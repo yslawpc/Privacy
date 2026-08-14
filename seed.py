@@ -14,17 +14,33 @@ import app
 
 
 def clear(conn):
-    for table in ("time_entries", "documents", "invoices", "matters", "clients"):
+    for table in ("sessions", "time_entries", "documents", "invoices",
+                  "matters", "clients", "users"):
         conn.execute(f"DELETE FROM {table}")
     # Reset autoincrement counters so IDs are predictable in the demo.
     conn.execute("DELETE FROM sqlite_sequence")
     conn.commit()
 
 
+def seed_users(conn):
+    """Create demo login accounts. Credentials are printed for convenience;
+    change or remove them before any real use."""
+    users = [
+        {"username": "admin", "name": "Firm Administrator",
+         "email": "admin@example.com", "password": "admin123", "role": "admin"},
+        {"username": "jattorney", "name": "Jordan Attorney",
+         "email": "jordan@example.com", "password": "member123", "role": "member"},
+    ]
+    for u in users:
+        app._insert_user(conn, u, role=u["role"])
+    return users
+
+
 def seed():
     app.init_db()
     conn = app.get_conn()
     clear(conn)
+    users = seed_users(conn)
 
     clients = [
         {"name": "Miriam Feldman", "company": "Feldman Bakery LLC",
@@ -106,9 +122,14 @@ def seed():
 
     conn.close()
     print("Seeded demo data:")
-    print(f"  {len(clients)} clients, {len(matters)} matters, "
+    print(f"  {len(users)} users, {len(clients)} clients, {len(matters)} matters, "
           f"{len(time_entries)} time entries, {len(documents)} documents, 2 invoices")
     print(f"  Database: {app.DB_PATH}")
+    print("")
+    print("Demo login accounts (change these before real use):")
+    for u in users:
+        print(f"  {u['role']:6} — username: {u['username']:10} password: {u['password']}")
+    print("")
     print("Start the app with:  python3 app.py")
 
 

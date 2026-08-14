@@ -13,20 +13,30 @@ Run it with::
 then open http://localhost:8000 in a browser.
 
 Core areas covered:
+  * Users          - accounts with roles (admin / member) and login sessions
   * Clients        - contacts the firm represents
   * Matters        - legal cases/engagements tied to a client
   * Time entries   - billable/non-billable work logged against a matter
   * Documents      - notes and document records attached to matters
   * Invoices       - generated from uninvoiced billable time entries
   * Dashboard      - roll-up statistics across the whole firm
+
+Access control:
+  Every /api endpoint except the public auth endpoints requires a valid login
+  session (cookie). User-management endpoints additionally require the 'admin'
+  role. On first run the app has no users; the frontend presents a one-time
+  setup screen to create the initial administrator.
 """
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -41,6 +51,25 @@ PORT = int(os.environ.get("PMS_PORT", "8000"))
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    name          TEXT,
+    email         TEXT,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'member',
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
+    last_login    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token      TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clients (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL,
@@ -151,6 +180,242 @@ def to_float(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         raise ApiError(400, f"'{value}' is not a valid number")
+
+
+# ---------------------------------------------------------------------------
+# Authentication & access control
+# ---------------------------------------------------------------------------
+
+PBKDF2_ITERATIONS = 200_000
+SESSION_TTL_HOURS = 12
+COOKIE_NAME = "pms_session"
+VALID_ROLES = {"admin", "member"}
+USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
+
+
+def hash_password(password):
+    if not password or len(password) < 6:
+        raise ApiError(400, "Password must be at least 6 characters")
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password, stored):
+    try:
+        algo, iters, salt_hex, hash_hex = stored.split("$")
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iters)
+        )
+        return secrets.compare_digest(dk.hex(), hash_hex)
+    except Exception:  # noqa: BLE001 - any malformed hash fails verification
+        return False
+
+
+def public_user(row):
+    """A user dict safe to return to the client (no password hash)."""
+    if row is None:
+        return None
+    u = dict(row)
+    u.pop("password_hash", None)
+    u.pop("expires_at", None)
+    u["active"] = bool(u.get("active"))
+    return u
+
+
+def create_session(conn, user_id):
+    token = secrets.token_urlsafe(32)
+    created = datetime.now().replace(microsecond=0)
+    expires = created + timedelta(hours=SESSION_TTL_HOURS)
+    conn.execute(
+        "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        (token, user_id, created.isoformat(sep=" "), expires.isoformat(sep=" ")),
+    )
+    conn.commit()
+    return token
+
+
+def user_from_token(conn, token):
+    """Resolve the active user for a session token, or None."""
+    if not token:
+        return None
+    row = conn.execute(
+        "SELECT s.expires_at AS expires_at, u.* FROM sessions s "
+        "JOIN users u ON u.id = s.user_id WHERE s.token = ?",
+        (token,),
+    ).fetchone()
+    if row is None:
+        return None
+    # ISO timestamps with a space separator compare correctly as strings.
+    if row["expires_at"] < now_iso():
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.commit()
+        return None
+    if not row["active"]:
+        return None
+    return public_user(row)
+
+
+def destroy_session(conn, token):
+    if token:
+        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.commit()
+
+
+def _touch_login(conn, uid):
+    conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (now_iso(), uid))
+    conn.commit()
+
+
+def _public_user_by_id(conn, uid):
+    row = conn.execute(
+        "SELECT id, username, name, email, role, active, created_at, last_login "
+        "FROM users WHERE id = ?",
+        (uid,),
+    ).fetchone()
+    return public_user(row)
+
+
+def _insert_user(conn, data, role=None):
+    username = (data.get("username") or "").strip().lower()
+    if not USERNAME_RE.match(username):
+        raise ApiError(400, "Username must be 3-32 chars: lowercase letters, numbers, . _ -")
+    if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+        raise ApiError(400, "That username is already taken")
+    r = role or (data.get("role") or "member")
+    if r not in VALID_ROLES:
+        raise ApiError(400, "role must be 'admin' or 'member'")
+    ph = hash_password(data.get("password") or "")
+    cur = conn.execute(
+        "INSERT INTO users (username, name, email, password_hash, role, active, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 1, ?)",
+        (
+            username,
+            (data.get("name") or "").strip(),
+            (data.get("email") or "").strip(),
+            ph,
+            r,
+            now_iso(),
+        ),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+# --- Auth endpoints (see route table for which are public) -----------------
+
+def auth_status(conn, ctx):
+    setup_needed = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    return {"setup_needed": setup_needed, "user": ctx.user}
+
+
+def auth_setup(conn, data, ctx):
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0:
+        raise ApiError(400, "Setup has already been completed")
+    require(data, "username", "password")
+    uid = _insert_user(conn, data, role="admin")
+    ctx.set_cookie(create_session(conn, uid))
+    _touch_login(conn, uid)
+    return {"user": _public_user_by_id(conn, uid)}
+
+
+def auth_login(conn, data, ctx):
+    require(data, "username", "password")
+    row = conn.execute(
+        "SELECT * FROM users WHERE username = ?", ((data["username"] or "").strip().lower(),)
+    ).fetchone()
+    if row is None or not verify_password(data["password"], row["password_hash"]):
+        raise ApiError(401, "Invalid username or password")
+    if not row["active"]:
+        raise ApiError(403, "This account has been deactivated")
+    ctx.set_cookie(create_session(conn, row["id"]))
+    _touch_login(conn, row["id"])
+    return {"user": public_user(row)}
+
+
+def auth_logout(conn, ctx):
+    destroy_session(conn, ctx.token)
+    ctx.clear_cookie()
+    return {"ok": True}
+
+
+def auth_change_password(conn, data, ctx):
+    require(data, "current_password", "new_password")
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (ctx.user["id"],)).fetchone()
+    if not verify_password(data["current_password"], row["password_hash"]):
+        raise ApiError(400, "Current password is incorrect")
+    conn.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (hash_password(data["new_password"]), ctx.user["id"]),
+    )
+    conn.commit()
+    return {"ok": True}
+
+
+# --- User management (admin only) ------------------------------------------
+
+def list_users(conn):
+    return rows_to_list(
+        conn.execute(
+            "SELECT id, username, name, email, role, active, created_at, last_login "
+            "FROM users ORDER BY username COLLATE NOCASE"
+        ).fetchall()
+    )
+
+
+def create_user(conn, data):
+    require(data, "username", "password")
+    uid = _insert_user(conn, data)
+    return _public_user_by_id(conn, uid)
+
+
+def _active_admin_count(conn):
+    return conn.execute(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1"
+    ).fetchone()[0]
+
+
+def update_user(conn, uid, data, ctx):
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "User not found")
+    role = (data.get("role") or row["role"])
+    if role not in VALID_ROLES:
+        raise ApiError(400, "role must be 'admin' or 'member'")
+    active = 1 if data.get("active", bool(row["active"])) else 0
+    # Never allow the last active administrator to be demoted or deactivated.
+    if row["role"] == "admin" and (role != "admin" or active == 0) and _active_admin_count(conn) <= 1:
+        raise ApiError(400, "Cannot remove the last active administrator")
+    conn.execute(
+        "UPDATE users SET name = ?, email = ?, role = ?, active = ? WHERE id = ?",
+        (
+            data.get("name") if data.get("name") is not None else row["name"],
+            data.get("email") if data.get("email") is not None else row["email"],
+            role,
+            active,
+            uid,
+        ),
+    )
+    if data.get("password"):
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(data["password"]), uid),
+        )
+    conn.commit()
+    return _public_user_by_id(conn, uid)
+
+
+def delete_user(conn, uid, ctx):
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "User not found")
+    if ctx.user and ctx.user["id"] == uid:
+        raise ApiError(400, "You cannot delete your own account")
+    if row["role"] == "admin" and _active_admin_count(conn) <= 1:
+        raise ApiError(400, "Cannot delete the last active administrator")
+    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+    conn.commit()
+    return {"deleted": uid}
 
 
 # ---------------------------------------------------------------------------
@@ -698,42 +963,75 @@ def dashboard_stats(conn, params):
 # ---------------------------------------------------------------------------
 # Routing
 # ---------------------------------------------------------------------------
-# Each route is (method, compiled-regex, handler). Handlers receive
-# (conn, match, query_params, body) and return a JSON-serialisable value.
+# Each route is (method, compiled-regex, handler, auth). Handlers receive
+# (conn, match, query_params, body, ctx) and return a JSON-serialisable value.
+# `auth` is one of:
+#   "public" - no session required
+#   "user"   - any authenticated, active user
+#   "admin"  - authenticated user with the 'admin' role
 
 def _p(pattern):
     return re.compile("^" + pattern + "$")
 
 ROUTES = [
-    ("GET", _p(r"/api/stats"), lambda c, m, q, b: dashboard_stats(c, q)),
+    # -- Authentication (public where noted) --
+    ("GET", _p(r"/api/auth/status"), lambda c, m, q, b, x: auth_status(c, x), "public"),
+    ("POST", _p(r"/api/auth/setup"), lambda c, m, q, b, x: auth_setup(c, b, x), "public"),
+    ("POST", _p(r"/api/auth/login"), lambda c, m, q, b, x: auth_login(c, b, x), "public"),
+    ("POST", _p(r"/api/auth/logout"), lambda c, m, q, b, x: auth_logout(c, x), "user"),
+    ("PUT", _p(r"/api/auth/password"), lambda c, m, q, b, x: auth_change_password(c, b, x), "user"),
 
-    ("GET", _p(r"/api/clients"), lambda c, m, q, b: list_clients(c, q)),
-    ("POST", _p(r"/api/clients"), lambda c, m, q, b: create_client(c, b)),
-    ("GET", _p(r"/api/clients/(\d+)"), lambda c, m, q, b: get_client(c, int(m.group(1)))),
-    ("PUT", _p(r"/api/clients/(\d+)"), lambda c, m, q, b: update_client(c, int(m.group(1)), b)),
-    ("DELETE", _p(r"/api/clients/(\d+)"), lambda c, m, q, b: delete_client(c, int(m.group(1)))),
+    # -- User management (admin only) --
+    ("GET", _p(r"/api/users"), lambda c, m, q, b, x: list_users(c), "admin"),
+    ("POST", _p(r"/api/users"), lambda c, m, q, b, x: create_user(c, b), "admin"),
+    ("PUT", _p(r"/api/users/(\d+)"), lambda c, m, q, b, x: update_user(c, int(m.group(1)), b, x), "admin"),
+    ("DELETE", _p(r"/api/users/(\d+)"), lambda c, m, q, b, x: delete_user(c, int(m.group(1)), x), "admin"),
 
-    ("GET", _p(r"/api/matters"), lambda c, m, q, b: list_matters(c, q)),
-    ("POST", _p(r"/api/matters"), lambda c, m, q, b: create_matter(c, b)),
-    ("GET", _p(r"/api/matters/(\d+)"), lambda c, m, q, b: get_matter(c, int(m.group(1)))),
-    ("PUT", _p(r"/api/matters/(\d+)"), lambda c, m, q, b: update_matter(c, int(m.group(1)), b)),
-    ("DELETE", _p(r"/api/matters/(\d+)"), lambda c, m, q, b: delete_matter(c, int(m.group(1)))),
+    # -- Practice data (any authenticated user) --
+    ("GET", _p(r"/api/stats"), lambda c, m, q, b, x: dashboard_stats(c, q), "user"),
 
-    ("GET", _p(r"/api/time_entries"), lambda c, m, q, b: list_time_entries(c, q)),
-    ("POST", _p(r"/api/time_entries"), lambda c, m, q, b: create_time_entry(c, b)),
-    ("PUT", _p(r"/api/time_entries/(\d+)"), lambda c, m, q, b: update_time_entry(c, int(m.group(1)), b)),
-    ("DELETE", _p(r"/api/time_entries/(\d+)"), lambda c, m, q, b: delete_time_entry(c, int(m.group(1)))),
+    ("GET", _p(r"/api/clients"), lambda c, m, q, b, x: list_clients(c, q), "user"),
+    ("POST", _p(r"/api/clients"), lambda c, m, q, b, x: create_client(c, b), "user"),
+    ("GET", _p(r"/api/clients/(\d+)"), lambda c, m, q, b, x: get_client(c, int(m.group(1))), "user"),
+    ("PUT", _p(r"/api/clients/(\d+)"), lambda c, m, q, b, x: update_client(c, int(m.group(1)), b), "user"),
+    ("DELETE", _p(r"/api/clients/(\d+)"), lambda c, m, q, b, x: delete_client(c, int(m.group(1))), "user"),
 
-    ("GET", _p(r"/api/documents"), lambda c, m, q, b: list_documents(c, q)),
-    ("POST", _p(r"/api/documents"), lambda c, m, q, b: create_document(c, b)),
-    ("DELETE", _p(r"/api/documents/(\d+)"), lambda c, m, q, b: delete_document(c, int(m.group(1)))),
+    ("GET", _p(r"/api/matters"), lambda c, m, q, b, x: list_matters(c, q), "user"),
+    ("POST", _p(r"/api/matters"), lambda c, m, q, b, x: create_matter(c, b), "user"),
+    ("GET", _p(r"/api/matters/(\d+)"), lambda c, m, q, b, x: get_matter(c, int(m.group(1))), "user"),
+    ("PUT", _p(r"/api/matters/(\d+)"), lambda c, m, q, b, x: update_matter(c, int(m.group(1)), b), "user"),
+    ("DELETE", _p(r"/api/matters/(\d+)"), lambda c, m, q, b, x: delete_matter(c, int(m.group(1))), "user"),
 
-    ("GET", _p(r"/api/invoices"), lambda c, m, q, b: list_invoices(c, q)),
-    ("POST", _p(r"/api/invoices"), lambda c, m, q, b: create_invoice(c, b)),
-    ("GET", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b: get_invoice(c, int(m.group(1)))),
-    ("PUT", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b: update_invoice(c, int(m.group(1)), b)),
-    ("DELETE", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b: delete_invoice(c, int(m.group(1)))),
+    ("GET", _p(r"/api/time_entries"), lambda c, m, q, b, x: list_time_entries(c, q), "user"),
+    ("POST", _p(r"/api/time_entries"), lambda c, m, q, b, x: create_time_entry(c, b), "user"),
+    ("PUT", _p(r"/api/time_entries/(\d+)"), lambda c, m, q, b, x: update_time_entry(c, int(m.group(1)), b), "user"),
+    ("DELETE", _p(r"/api/time_entries/(\d+)"), lambda c, m, q, b, x: delete_time_entry(c, int(m.group(1))), "user"),
+
+    ("GET", _p(r"/api/documents"), lambda c, m, q, b, x: list_documents(c, q), "user"),
+    ("POST", _p(r"/api/documents"), lambda c, m, q, b, x: create_document(c, b), "user"),
+    ("DELETE", _p(r"/api/documents/(\d+)"), lambda c, m, q, b, x: delete_document(c, int(m.group(1))), "user"),
+
+    ("GET", _p(r"/api/invoices"), lambda c, m, q, b, x: list_invoices(c, q), "user"),
+    ("POST", _p(r"/api/invoices"), lambda c, m, q, b, x: create_invoice(c, b), "user"),
+    ("GET", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b, x: get_invoice(c, int(m.group(1))), "user"),
+    ("PUT", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b, x: update_invoice(c, int(m.group(1)), b), "user"),
+    ("DELETE", _p(r"/api/invoices/(\d+)"), lambda c, m, q, b, x: delete_invoice(c, int(m.group(1))), "user"),
 ]
+
+
+class RequestContext:
+    """Per-request state: the resolved user plus any session-cookie action."""
+
+    def __init__(self, token, user):
+        self.token = token
+        self.user = user
+        self._cookie = None  # ("set", token) | ("clear",)
+
+    def set_cookie(self, token):
+        self._cookie = ("set", token)
+
+    def clear_cookie(self):
+        self._cookie = ("clear",)
 
 
 # ---------------------------------------------------------------------------
@@ -754,13 +1052,41 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "PracticeMgmt/1.0"
 
     # -- helpers ----------------------------------------------------------
-    def _send_json(self, obj, status=200):
+    def _send_json(self, obj, status=200, ctx=None):
         payload = json.dumps(obj, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        if ctx is not None and ctx._cookie is not None:
+            if ctx._cookie[0] == "set":
+                self.send_header("Set-Cookie", self._cookie_header(ctx._cookie[1], SESSION_TTL_HOURS * 3600))
+            else:
+                self.send_header("Set-Cookie", self._cookie_header("", 0))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _cookie_header(self, token, max_age):
+        # HttpOnly keeps the token out of JS; SameSite=Lax blocks CSRF on
+        # cross-site POSTs. (Add 'Secure' when serving over HTTPS.)
+        return "; ".join([
+            f"{COOKIE_NAME}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={max_age}",
+        ])
+
+    def _session_token(self):
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except Exception:  # noqa: BLE001 - malformed cookie header
+            return None
+        morsel = jar.get(COOKIE_NAME)
+        return morsel.value if morsel else None
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -821,7 +1147,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(404, "Not found")
             return
 
-        for route_method, regex, handler in ROUTES:
+        for route_method, regex, handler, auth in ROUTES:
             if route_method != method:
                 continue
             match = regex.match(path)
@@ -829,11 +1155,20 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             conn = get_conn()
             try:
+                token = self._session_token()
+                ctx = RequestContext(token, user_from_token(conn, token))
+                # Access control gate.
+                if auth in ("user", "admin") and ctx.user is None:
+                    raise ApiError(401, "Authentication required")
+                if auth == "admin" and ctx.user.get("role") != "admin":
+                    raise ApiError(403, "Administrator access required")
+
                 query = self._query(parsed)
                 body = self._read_body() if method in ("POST", "PUT") else {}
-                result = handler(conn, match, query, body)
-                status = 201 if method == "POST" else 200
-                self._send_json(result, status)
+                result = handler(conn, match, query, body, ctx)
+                # Creation of resources returns 201; auth actions return 200.
+                status = 201 if (method == "POST" and not path.startswith("/api/auth/")) else 200
+                self._send_json(result, status, ctx)
             except ApiError as exc:
                 self._send_json({"error": exc.message}, exc.status)
             except Exception as exc:  # noqa: BLE001 - surface as 500

@@ -49,6 +49,8 @@ function toast(msg, kind = "ok") {
 // API client
 // ---------------------------------------------------------------------------
 
+let currentUser = null;
+
 async function api(path, method = "GET", body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
@@ -60,6 +62,12 @@ async function api(path, method = "GET", body) {
   let data = null;
   if (text) {
     try { data = JSON.parse(text); } catch (_) { data = { error: text }; }
+  }
+  if (res.status === 401 && !path.startsWith("/auth/")) {
+    // Session expired or missing — drop back to the login screen.
+    currentUser = null;
+    renderLogin("Your session has expired. Please sign in again.");
+    throw new Error("Not authenticated");
   }
   if (!res.ok) {
     throw new Error((data && data.error) || `Request failed (${res.status})`);
@@ -775,10 +783,204 @@ function debounce(fn, ms) {
 }
 
 // ---------------------------------------------------------------------------
+// Authentication UI
+// ---------------------------------------------------------------------------
+
+const authScreen = $("#auth-screen");
+const appEl = $("#app");
+
+function showAuth(html) {
+  appEl.classList.add("hidden");
+  authScreen.classList.remove("hidden");
+  authScreen.innerHTML = `<div class="auth-card">
+    <div class="auth-brand"><div class="brand-mark">§</div>
+      <div><div class="t1">Practice Management</div><div class="t2">Law Firm</div></div></div>
+    ${html}
+  </div>`;
+}
+
+function showApp() {
+  authScreen.classList.add("hidden");
+  authScreen.innerHTML = "";
+  appEl.classList.remove("hidden");
+  renderUserBox();
+  if (!location.hash) location.hash = "#/dashboard";
+  route();
+}
+
+function renderUserBox() {
+  const u = currentUser || {};
+  const initials = (u.name || u.username || "?").trim().slice(0, 1).toUpperCase();
+  $("#nav-users").style.display = u.role === "admin" ? "" : "none";
+  $("#user-box").innerHTML = `
+    <div class="who">
+      <div class="avatar">${esc(initials)}</div>
+      <div><div class="uname">${esc(u.name || u.username)}</div><div class="urole">${esc(u.role)}</div></div>
+    </div>
+    <div class="actions">
+      <a id="change-pw">Password</a>
+      <a id="logout">Log out</a>
+    </div>`;
+  $("#logout").onclick = logout;
+  $("#change-pw").onclick = changePasswordForm;
+}
+
+function renderSetup() {
+  showAuth(`
+    <h2>Create administrator</h2>
+    <p class="sub">Welcome. Set up the first account — it will have full administrator access.</p>
+    <div id="auth-err"></div>
+    <form id="setup-form">
+      ${field("Your name", "name", { placeholder: "Jane Attorney" })}
+      ${field("Username", "username", { placeholder: "jane", required: true })}
+      ${field("Password", "password", { type: "password", placeholder: "At least 6 characters", required: true })}
+      ${field("Confirm password", "confirm", { type: "password", required: true })}
+      <button class="btn" id="setup-btn" type="submit">Create account &amp; sign in</button>
+    </form>`);
+  $("#setup-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const d = formData($("#setup-form"));
+    if ((d.password || "").length < 6) return authError("Password must be at least 6 characters.");
+    if (d.password !== d.confirm) return authError("Passwords do not match.");
+    try {
+      const res = await api("/auth/setup", "POST", { name: d.name, username: d.username, password: d.password });
+      currentUser = res.user;
+      toast("Welcome, " + (currentUser.name || currentUser.username));
+      showApp();
+    } catch (err) { authError(err.message); }
+  };
+}
+
+function renderLogin(message) {
+  showAuth(`
+    <h2>Sign in</h2>
+    <p class="sub">Enter your credentials to access the system.</p>
+    <div id="auth-err"></div>
+    <form id="login-form">
+      ${field("Username", "username", { required: true })}
+      ${field("Password", "password", { type: "password", required: true })}
+      <button class="btn" id="login-btn" type="submit">Sign in</button>
+    </form>`);
+  if (message) authError(message);
+  $("#f_username").focus();
+  $("#login-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const d = formData($("#login-form"));
+    try {
+      const res = await api("/auth/login", "POST", { username: d.username, password: d.password });
+      currentUser = res.user;
+      toast("Signed in");
+      showApp();
+    } catch (err) { authError(err.message); }
+  };
+}
+
+function authError(msg) {
+  const box = $("#auth-err");
+  if (box) box.innerHTML = `<div class="auth-error">${esc(msg)}</div>`;
+}
+
+async function logout() {
+  try { await api("/auth/logout", "POST"); } catch (_) { /* ignore */ }
+  currentUser = null;
+  renderLogin();
+}
+
+function changePasswordForm() {
+  const body = `<form id="pw-form">
+    ${field("Current password", "current_password", { type: "password", required: true })}
+    ${field("New password", "new_password", { type: "password", placeholder: "At least 6 characters", required: true })}
+    ${field("Confirm new password", "confirm", { type: "password", required: true })}
+  </form>`;
+  openModal("Change Password", body, `<button class="btn secondary" data-close>Cancel</button><button class="btn" id="save-pw">Update</button>`);
+  $("#save-pw").onclick = async () => {
+    const d = formData($("#pw-form"));
+    if ((d.new_password || "").length < 6) return toast("New password must be at least 6 characters", "err");
+    if (d.new_password !== d.confirm) return toast("New passwords do not match", "err");
+    try {
+      await api("/auth/password", "PUT", { current_password: d.current_password, new_password: d.new_password });
+      closeModal(); toast("Password updated");
+    } catch (e) { toast(e.message, "err"); }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Users view (admin only)
+// ---------------------------------------------------------------------------
+
+async function renderUsers() {
+  if (!currentUser || currentUser.role !== "admin") {
+    return notFound("Administrator access required.");
+  }
+  const users = await api("/users");
+  view.innerHTML = `
+    <div class="page-head">
+      <div><h1>Users</h1><p>Manage who can access the system</p></div>
+      <button class="btn" id="new-user">+ New User</button>
+    </div>
+    <div class="panel"><div class="panel-body"><table><thead><tr>
+      <th>Username</th><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Last login</th><th></th>
+    </tr></thead><tbody>${users
+      .map(
+        (u) => `<tr>
+          <td class="mono">${esc(u.username)}${u.id === currentUser.id ? ' <span class="muted">(you)</span>' : ""}</td>
+          <td>${esc(u.name) || '<span class="muted">—</span>'}</td>
+          <td>${esc(u.email) || '<span class="muted">—</span>'}</td>
+          <td><span class="badge ${u.role === "admin" ? "pending" : "no"}">${esc(u.role)}</span></td>
+          <td>${u.active ? '<span class="badge yes">Active</span>' : '<span class="badge void">Disabled</span>'}</td>
+          <td>${u.last_login ? fmtDate(u.last_login) : '<span class="muted">never</span>'}</td>
+          <td>
+            <button class="btn ghost small" data-edit="${u.id}">Edit</button>
+            ${u.id === currentUser.id ? "" : `<button class="btn ghost small" data-del="${u.id}">Delete</button>`}
+          </td></tr>`
+      )
+      .join("")}</tbody></table></div></div>`;
+
+  $("#new-user").onclick = () => userForm();
+  view.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => userForm(users.find((u) => String(u.id) === b.dataset.edit))));
+  view.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+    const u = users.find((x) => String(x.id) === b.dataset.del);
+    if (!confirm(`Delete user "${u.username}"? This cannot be undone.`)) return;
+    try { await api("/users/" + b.dataset.del, "DELETE"); toast("User deleted"); route(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+}
+
+function userForm(existing) {
+  const u = existing || {};
+  const body = `<form id="user-form">
+    ${field("Username", "username", { value: u.username, required: !existing })}
+    ${existing ? "" : '<div class="field" style="margin-top:-8px;"><span class="muted" style="font-size:12px;">Lowercase letters, numbers, . _ - (3–32 chars)</span></div>'}
+    ${field("Full name", "name", { value: u.name })}
+    ${field("Email", "email", { type: "email", value: u.email })}
+    <div class="field-row">
+      ${select("Role", "role", [{ value: "member", label: "Member" }, { value: "admin", label: "Administrator" }], u.role || "member")}
+      ${existing ? select("Status", "active", [{ value: "1", label: "Active" }, { value: "0", label: "Disabled" }], u.active ? "1" : "0") : ""}
+    </div>
+    ${field(existing ? "Reset password (optional)" : "Password", "password", { type: "password", placeholder: existing ? "Leave blank to keep current" : "At least 6 characters", required: !existing })}
+  </form>`;
+  openModal(existing ? "Edit User" : "New User", body, `<button class="btn secondary" data-close>Cancel</button><button class="btn" id="save-user">Save</button>`);
+  if (existing) $("#f_username").disabled = true; // usernames are immutable
+  $("#save-user").onclick = async () => {
+    const d = formData($("#user-form"));
+    if (d.active !== undefined) d.active = d.active === "1";
+    if (!existing && !d.username.trim()) return toast("Username is required", "err");
+    if (!existing && (d.password || "").length < 6) return toast("Password must be at least 6 characters", "err");
+    if (existing && !d.password) delete d.password; // don't send an empty password
+    try {
+      if (existing) await api("/users/" + existing.id, "PUT", d);
+      else await api("/users", "POST", d);
+      closeModal(); toast("User saved"); route();
+    } catch (e) { toast(e.message, "err"); }
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 
 async function route() {
+  if (!currentUser) return; // guarded views require a session
   const hash = location.hash || "#/dashboard";
   const parts = hash.replace(/^#\//, "").split("/");
   const [section, id] = parts;
@@ -798,14 +1000,29 @@ async function route() {
     else if (section === "documents") await renderDocuments();
     else if (section === "invoices" && id) await renderInvoiceDetail(id);
     else if (section === "invoices") await renderInvoices();
+    else if (section === "users") await renderUsers();
     else notFound("Unknown page.");
   } catch (e) {
+    if (e.message === "Not authenticated") return; // handled by api()
     view.innerHTML = `<div class="page-head"><h1>Error</h1></div>${empty("⚠", e.message)}`;
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+async function bootstrap() {
+  try {
+    const status = await api("/auth/status");
+    if (status.setup_needed) return renderSetup();
+    if (status.user) { currentUser = status.user; return showApp(); }
+    return renderLogin();
+  } catch (e) {
+    showAuth(`<h2>Unavailable</h2><p class="sub">Could not reach the server. Is it running?</p>
+      <div class="auth-error">${esc(e.message)}</div>`);
+  }
+}
+
 window.addEventListener("hashchange", route);
-window.addEventListener("DOMContentLoaded", () => {
-  if (!location.hash) location.hash = "#/dashboard";
-  route();
-});
+window.addEventListener("DOMContentLoaded", bootstrap);
