@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Practice Management</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">§</div>
+        <div>
+          <div class="brand-name">Practice</div>
+          <div class="brand-sub">Management</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <a href="#/dashboard" data-view="dashboard" class="nav-link">Dashboard</a>
+        <a href="#/clients" data-view="clients" class="nav-link">Clients</a>
+        <a href="#/matters" data-view="matters" class="nav-link">Matters</a>
+        <a href="#/time" data-view="time" class="nav-link">Time Tracking</a>
+        <a href="#/documents" data-view="documents" class="nav-link">Documents</a>
+        <a href="#/invoices" data-view="invoices" class="nav-link">Billing</a>
+      </nav>
+      <div class="sidebar-footer">Local demo &middot; SQLite</div>
+    </aside>
+
+    <main class="main">
+      <div id="view"></div>
+    </main>
+  </div>
+
+  <!-- Modal host -->
+  <div id="modal-overlay" class="modal-overlay hidden">
+    <div class="modal" id="modal"></div>
+  </div>
+
+  <!-- Toast host -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
